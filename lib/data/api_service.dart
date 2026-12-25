@@ -39,6 +39,29 @@ class CachedApiResponse<T> {
   });
 }
 
+/// Driver and constructor standings for display, with the season they
+/// actually belong to.
+class StandingsSnapshot {
+  /// Season the caller asked for.
+  final String requestedSeason;
+
+  /// Season the standings are from.
+  final String season;
+  final CachedApiResponse<List<DriverStanding>> drivers;
+  final CachedApiResponse<List<ConstructorStanding>> constructors;
+
+  const StandingsSnapshot({
+    required this.requestedSeason,
+    required this.season,
+    required this.drivers,
+    required this.constructors,
+  });
+
+  /// True when these are last season's final standings standing in for a
+  /// season that has not been scored yet.
+  bool get isPreviousSeason => season != requestedSeason;
+}
+
 class _CachedBody {
   final String body;
   final DateTime? updatedAt;
@@ -48,7 +71,11 @@ class _CachedBody {
 
 class _ApiHttpException implements Exception {
   final int statusCode;
-  const _ApiHttpException(this.statusCode);
+
+  /// From a 429's `Retry-After` header, when it gave a number of seconds.
+  final Duration? retryAfter;
+
+  const _ApiHttpException(this.statusCode, {this.retryAfter});
 
   @override
   String toString() => '_ApiHttpException(statusCode: $statusCode)';
@@ -63,6 +90,17 @@ class ApiService {
   static const Duration _requestTimeout = Duration(seconds: 10);
   static const int _maxRetries = 2;
   static const Duration _retryBaseDelay = Duration(milliseconds: 250);
+
+  /// Longest `Retry-After` worth waiting for on a 429. A longer one means
+  /// the API wants us gone for a while, so we serve the cache instead.
+  static const Duration _maxRetryAfter = Duration(seconds: 5);
+
+  /// A cached response this recent is returned without a request. Home,
+  /// the Widgets tab and the widget refresh all ask for the same data within
+  /// seconds of launch; this keeps that to one request per endpoint, which
+  /// also keeps us under the API's rate limit.
+  @visibleForTesting
+  static Duration freshFor = const Duration(seconds: 30);
 
   /// Jolpica's maximum page size. Its default is 30 rows, which truncates
   /// anything longer unless we ask for more and follow `offset`.
@@ -148,21 +186,63 @@ class ApiService {
     );
   }
 
+  /// Standings for [season], or the previous season's final standings when
+  /// [season] has none yet.
+  ///
+  /// Between the new year and the first race the current season has a
+  /// calendar but no standings. Rather than showing empty tables for weeks,
+  /// callers get last season's final standings, flagged through
+  /// [StandingsSnapshot.isPreviousSeason] so they can label them.
+  Future<StandingsSnapshot> getStandingsOrPreviousSeason({
+    String? season,
+  }) async {
+    final requested = season ?? DateTime.now().year.toString();
+
+    Future<StandingsSnapshot> load(String forSeason) async {
+      // Future.wait so that when both requests fail, neither error is left
+      // unhandled.
+      final results = await Future.wait<Object>([
+        getDriverStandingsSnapshot(season: forSeason),
+        getConstructorStandingsSnapshot(season: forSeason),
+      ]);
+      return StandingsSnapshot(
+        requestedSeason: requested,
+        season: forSeason,
+        drivers: results[0] as CachedApiResponse<List<DriverStanding>>,
+        constructors:
+            results[1] as CachedApiResponse<List<ConstructorStanding>>,
+      );
+    }
+
+    bool isEmpty(StandingsSnapshot snapshot) =>
+        snapshot.drivers.data.isEmpty && snapshot.constructors.data.isEmpty;
+
+    final current = await load(requested);
+    if (!isEmpty(current)) return current;
+    final year = int.tryParse(requested);
+    if (year == null) return current;
+    try {
+      final previous = await load('${year - 1}');
+      return isEmpty(previous) ? current : previous;
+    } catch (_) {
+      // The fallback is a nicety; an empty current season is still valid.
+      return current;
+    }
+  }
+
   Future<SeasonOverview> getSeasonOverview({String? season}) async {
     season ??= DateTime.now().year.toString();
     final responses = await Future.wait<Object>([
-      getDriverStandingsSnapshot(season: season),
-      getConstructorStandingsSnapshot(season: season),
+      getStandingsOrPreviousSeason(season: season),
       getNextRaceSnapshot(season: season),
       getRaceScheduleSnapshot(season: season),
     ]);
 
-    final driverResponse =
-        responses[0] as CachedApiResponse<List<DriverStanding>>;
-    final constructorResponse =
-        responses[1] as CachedApiResponse<List<ConstructorStanding>>;
-    final nextRaceResponse = responses[2] as CachedApiResponse<Race?>;
-    final scheduleResponse = responses[3] as CachedApiResponse<List<Race>>;
+    final standings = responses[0] as StandingsSnapshot;
+    final driverResponse = standings.drivers;
+    final constructorResponse = standings.constructors;
+    final nextRaceResponse = responses[1] as CachedApiResponse<Race?>;
+    final scheduleResponse = responses[2] as CachedApiResponse<List<Race>>;
 
     final overviewLastUpdated = _oldestTimestamp([
       driverResponse.lastUpdated,
@@ -187,6 +267,8 @@ class ApiService {
           constructorResponse.isFromCache ||
           scheduleResponse.isFromCache ||
           nextRaceResponse.isFromCache,
+      standingsSeason: standings.season,
+      isOffSeason: standings.isPreviousSeason,
     );
   }
 
@@ -490,13 +572,19 @@ class ApiService {
     required T Function(Map<String, dynamic>) parse,
     required Set<int> acceptedStatusCodes,
   }) async {
+    final fresh = await _readFreshCache(cacheKey, parse);
+    if (fresh != null) return fresh;
+
     Object? lastError;
     StackTrace? lastStackTrace;
     for (var attempt = 0; attempt <= _maxRetries; attempt++) {
       try {
         final response = await http.get(uri).timeout(_requestTimeout);
         if (!acceptedStatusCodes.contains(response.statusCode)) {
-          throw _ApiHttpException(response.statusCode);
+          throw _ApiHttpException(
+            response.statusCode,
+            retryAfter: _retryAfter(response),
+          );
         }
         final data = await _decodeJsonMap(response.body);
         final parsed = parse(data);
@@ -511,7 +599,7 @@ class ApiService {
         lastError = error;
         lastStackTrace = stackTrace;
         if (attempt < _maxRetries && _isTransient(error)) {
-          final delay = _retryDelay(attempt);
+          final delay = _delayFor(error, attempt);
           if (kDebugMode) {
             debugPrint(
               'ApiService retry ${attempt + 1}/$_maxRetries '
@@ -552,9 +640,16 @@ class ApiService {
       final canRetry = attempt < _maxRetries;
       try {
         final response = await http.get(uri).timeout(_requestTimeout);
-        if (response.statusCode >= 500 && canRetry) {
-          await Future.delayed(_retryDelay(attempt));
-          continue;
+        if (canRetry) {
+          final status = _ApiHttpException(
+            response.statusCode,
+            retryAfter: _retryAfter(response),
+          );
+          if (status.statusCode >= 500 ||
+              (status.statusCode == 429 && _isTransient(status))) {
+            await Future.delayed(_delayFor(status, attempt));
+            continue;
+          }
         }
         return response;
       } catch (error) {
@@ -570,8 +665,50 @@ class ApiService {
     }
   }
 
+  /// A recent cached response, served without a request. See [freshFor].
+  Future<CachedApiResponse<T>?> _readFreshCache<T>(
+    String cacheKey,
+    T Function(Map<String, dynamic>) parse,
+  ) async {
+    if (freshFor <= Duration.zero) return null;
+    final cached = await _readCachedBody(cacheKey);
+    final updatedAt = cached?.updatedAt;
+    if (cached == null || updatedAt == null) return null;
+    final age = DateTime.now().difference(updatedAt);
+    if (age.isNegative || age > freshFor) return null;
+    try {
+      return CachedApiResponse(
+        data: parse(await _decodeJsonMap(cached.body)),
+        lastUpdated: updatedAt,
+        isFromCache: false,
+      );
+    } catch (_) {
+      return null; // Unreadable cache: fall through to the network.
+    }
+  }
+
+  /// `Retry-After` in seconds; the HTTP-date form is ignored.
+  static Duration? _retryAfter(http.Response response) {
+    if (response.statusCode != 429) return null;
+    final seconds = int.tryParse(response.headers['retry-after']?.trim() ?? '');
+    return seconds == null || seconds < 0 ? null : Duration(seconds: seconds);
+  }
+
+  static Duration _delayFor(Object error, int attempt) {
+    final backoff = _retryDelay(attempt);
+    final retryAfter = error is _ApiHttpException ? error.retryAfter : null;
+    return retryAfter != null && retryAfter > backoff ? retryAfter : backoff;
+  }
+
   static bool _isTransient(Object error) {
-    if (error is _ApiHttpException) return error.statusCode >= 500;
+    if (error is _ApiHttpException) {
+      if (error.statusCode == 429) {
+        // Retry a short wait; for a long one, give up and use the cache.
+        final wait = error.retryAfter;
+        return wait == null || wait <= _maxRetryAfter;
+      }
+      return error.statusCode >= 500;
+    }
     return error is SocketException ||
         error is TimeoutException ||
         error is http.ClientException;
@@ -613,6 +750,8 @@ class ApiService {
   static String _classifyError(Object error) {
     if (error is _ApiHttpException) {
       final code = error.statusCode;
+      // Expected under load and handled by backoff and the cache: not a bug.
+      if (code == 429) return 'rate-limited';
       if (code >= 500) return 'http-5xx';
       if (code >= 400) return 'http-4xx';
       return 'http-$code';
@@ -744,6 +883,80 @@ class ApiService {
       _cacheUpdatedAtKey(key),
       updatedAt.millisecondsSinceEpoch,
     );
+    if (!_cachePruned) {
+      _cachePruned = true;
+      await pruneCache(prefs, now: updatedAt);
+    }
+  }
+
+  /// Cached seasons other than the current and previous one are dropped once
+  /// they are this old. They are only an offline fallback for browsing.
+  static const Duration _otherSeasonCacheMaxAge = Duration(days: 14);
+
+  /// At most this many cached responses are kept for other seasons, newest
+  /// first, however recently they were browsed.
+  static const int _otherSeasonCacheMaxEntries = 24;
+
+  static bool _cachePruned = false;
+
+  @visibleForTesting
+  static void resetCachePruneForTesting() => _cachePruned = false;
+
+  /// Removes cached responses nobody needs any more.
+  ///
+  /// SharedPreferences loads every key into memory at startup, so a cache
+  /// that keeps each season ever browsed slows launch for good. The current
+  /// and previous season are always kept: the previous one backs the
+  /// off-season standings. Other seasons are kept for
+  /// [_otherSeasonCacheMaxAge], up to [_otherSeasonCacheMaxEntries].
+  /// Runs once per app run, on the first cache write.
+  @visibleForTesting
+  static Future<void> pruneCache(
+    SharedPreferences prefs, {
+    required DateTime now,
+  }) async {
+    const prefix = '$_cacheNamespace|';
+    const bodySuffix = '|body';
+    final current = now.year;
+    final others = <({String key, DateTime? updatedAt})>[];
+    for (final storageKey in prefs.getKeys()) {
+      if (!storageKey.startsWith(prefix) || !storageKey.endsWith(bodySuffix)) {
+        continue;
+      }
+      final key = storageKey.substring(
+        0,
+        storageKey.length - bodySuffix.length,
+      );
+      // Key shape: api_cache_v1|<bucket>|<season>
+      final season = int.tryParse(key.split('|').last);
+      if (season == current || season == current - 1) continue;
+      final updatedAtMs = prefs.getInt(_cacheUpdatedAtKey(key));
+      others.add((
+        key: key,
+        updatedAt: updatedAtMs == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch(updatedAtMs),
+      ));
+    }
+
+    // Newest first; entries with no timestamp sort last.
+    others.sort((a, b) {
+      final aTime = a.updatedAt, bTime = b.updatedAt;
+      if (aTime == null) return bTime == null ? 0 : 1;
+      if (bTime == null) return -1;
+      return bTime.compareTo(aTime);
+    });
+    for (var i = 0; i < others.length; i++) {
+      final entry = others[i];
+      final updatedAt = entry.updatedAt;
+      final tooOld =
+          updatedAt == null ||
+          now.difference(updatedAt) > _otherSeasonCacheMaxAge;
+      if (tooOld || i >= _otherSeasonCacheMaxEntries) {
+        await prefs.remove(_cacheBodyKey(entry.key));
+        await prefs.remove(_cacheUpdatedAtKey(entry.key));
+      }
+    }
   }
 
   Future<_CachedBody?> _readCachedBody(String key) async {

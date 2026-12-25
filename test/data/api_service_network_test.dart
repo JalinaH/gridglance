@@ -278,4 +278,315 @@ void main() {
       expect(error, isA<TimeoutException>());
     });
   });
+
+  group('ApiService off-season standings', () {
+    String driverStandings(List<String> ids) => jsonEncode({
+      'MRData': {
+        'StandingsTable': {
+          'StandingsLists': ids.isEmpty
+              ? <Object>[]
+              : [
+                  {
+                    'DriverStandings': [
+                      for (final id in ids)
+                        {
+                          'position': '1',
+                          'points': '10',
+                          'wins': '0',
+                          'Driver': {
+                            'driverId': id,
+                            'givenName': 'Test',
+                            'familyName': id,
+                          },
+                          'Constructors': <Object>[],
+                        },
+                    ],
+                  },
+                ],
+        },
+      },
+    });
+
+    const empty = '{"MRData":{"StandingsTable":{"StandingsLists":[]}}}';
+
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+    });
+
+    test('uses the requested season when it has standings', () async {
+      final seasons = <String>{};
+      final standings = await withClient(
+        () => ApiService().getStandingsOrPreviousSeason(season: '2026'),
+        (request) async {
+          seasons.add(request.url.pathSegments[2]);
+          return http.Response(
+            request.url.path.contains('driverstandings')
+                ? driverStandings(['norris'])
+                : empty,
+            200,
+          );
+        },
+      );
+
+      expect(seasons, {'2026'});
+      expect(standings.season, '2026');
+      expect(standings.isPreviousSeason, isFalse);
+      expect(standings.drivers.data.single.driverId, 'norris');
+    });
+
+    test('falls back to last season before the first race', () async {
+      final standings = await withClient(
+        () => ApiService().getStandingsOrPreviousSeason(season: '2027'),
+        (request) async => http.Response(
+          request.url.path.contains('/2026/driverstandings')
+              ? driverStandings(['norris'])
+              : empty,
+          200,
+        ),
+      );
+
+      expect(standings.requestedSeason, '2027');
+      expect(standings.season, '2026');
+      expect(standings.isPreviousSeason, isTrue);
+      expect(standings.drivers.data.single.driverId, 'norris');
+    });
+
+    test(
+      'stays on the requested season when last season is empty too',
+      () async {
+        final standings = await withClient(
+          () => ApiService().getStandingsOrPreviousSeason(season: '2027'),
+          (_) async => http.Response(empty, 200),
+        );
+
+        expect(standings.season, '2027');
+        expect(standings.isPreviousSeason, isFalse);
+        expect(standings.drivers.data, isEmpty);
+      },
+    );
+
+    test('stays on the requested season when the fallback fails', () async {
+      final standings = await withClient(
+        () => ApiService().getStandingsOrPreviousSeason(season: '2027'),
+        (request) async => request.url.path.contains('/2027/')
+            ? http.Response(empty, 200)
+            : http.Response('nope', 404),
+      );
+
+      expect(standings.season, '2027');
+      expect(standings.isPreviousSeason, isFalse);
+    });
+
+    test('season overview flags the off-season', () async {
+      final overview = await withClient(
+        () => ApiService().getSeasonOverview(season: '2027'),
+        (request) async {
+          final path = request.url.path;
+          if (path.contains('/2026/driverstandings')) {
+            return http.Response(driverStandings(['norris']), 200);
+          }
+          if (path.contains('standings')) return http.Response(empty, 200);
+          return http.Response('{"MRData":{"RaceTable":{"Races":[]}}}', 200);
+        },
+      );
+
+      expect(overview.isOffSeason, isTrue);
+      expect(overview.standingsSeason, '2026');
+      expect(overview.driverStandings, hasLength(1));
+    });
+  });
+
+  group('ApiService cache pruning', () {
+    final now = DateTime(2027, 3, 1);
+
+    Map<String, Object> entry(String bucket, String season, Duration age) {
+      final key = 'api_cache_v1|$bucket|$season';
+      return {
+        '$key|body': '{}',
+        '$key|updated_at': now.subtract(age).millisecondsSinceEpoch,
+      };
+    }
+
+    Future<Set<String>> prunedSeasons(Map<String, Object> initial) async {
+      SharedPreferences.setMockInitialValues(initial);
+      final prefs = await SharedPreferences.getInstance();
+      await ApiService.pruneCache(prefs, now: now);
+      return prefs
+          .getKeys()
+          .where((k) => k.endsWith('|body'))
+          .map((k) => k.split('|')[2])
+          .toSet();
+    }
+
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      ApiService.resetCachePruneForTesting();
+    });
+
+    test('always keeps the current and previous season', () async {
+      final kept = await prunedSeasons({
+        ...entry('driver_standings', '2027', const Duration(days: 90)),
+        ...entry('driver_standings', '2026', const Duration(days: 90)),
+      });
+
+      expect(kept, {'2027', '2026'});
+    });
+
+    test('drops other seasons once they are two weeks old', () async {
+      final kept = await prunedSeasons({
+        ...entry('driver_standings', '1998', const Duration(days: 3)),
+        ...entry('driver_standings', '1988', const Duration(days: 20)),
+      });
+
+      expect(kept, {'1998'});
+    });
+
+    test('removes the timestamp along with the body', () async {
+      SharedPreferences.setMockInitialValues(
+        entry('race_schedule', '1988', const Duration(days: 20)),
+      );
+      final prefs = await SharedPreferences.getInstance();
+      await ApiService.pruneCache(prefs, now: now);
+
+      expect(prefs.getKeys(), isEmpty);
+    });
+
+    test('caps other seasons at the 24 most recent', () async {
+      final initial = <String, Object>{
+        for (var i = 0; i < 30; i++)
+          ...entry('driver_standings', '${1990 + i}', Duration(hours: i)),
+      };
+
+      final kept = await prunedSeasons(initial);
+
+      expect(kept, hasLength(24));
+      expect(kept, contains('1990'));
+      expect(kept, isNot(contains('2019')));
+    });
+
+    test('drops an entry with no timestamp', () async {
+      final kept = await prunedSeasons({
+        'api_cache_v1|driver_standings|1988|body': '{}',
+      });
+
+      expect(kept, isEmpty);
+    });
+
+    test('leaves unrelated preferences alone', () async {
+      SharedPreferences.setMockInitialValues({
+        'favorite_driver_id': 'norris',
+        ...entry('driver_standings', '1988', const Duration(days: 20)),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      await ApiService.pruneCache(prefs, now: now);
+
+      expect(prefs.getString('favorite_driver_id'), 'norris');
+    });
+
+    test('a cache write prunes once per app run', () async {
+      SharedPreferences.setMockInitialValues(
+        entry('driver_standings', '1988', const Duration(days: 400)),
+      );
+
+      await withClient(
+        () => ApiService().getRaceSchedule(season: '2026'),
+        (_) async =>
+            http.Response('{"MRData":{"RaceTable":{"Races":[]}}}', 200),
+      );
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getKeys().where((k) => k.contains('|1988|')), isEmpty);
+      expect(
+        prefs.getKeys().where((k) => k.contains('race_schedule|2026|body')),
+        hasLength(1),
+      );
+    });
+  });
+
+  group('ApiService rate limits and fresh cache', () {
+    const schedule = '{"MRData":{"RaceTable":{"Races":[]}}}';
+
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      ApiService.resetCachePruneForTesting();
+    });
+    tearDown(() => ApiService.freshFor = const Duration(seconds: 30));
+
+    test('retries a 429 after a short Retry-After', () async {
+      var calls = 0;
+      await withClient(
+        () => ApiService().getRaceSchedule(season: '2026'),
+        (_) async => ++calls == 1
+            ? http.Response('slow down', 429, headers: {'retry-after': '0'})
+            : http.Response(schedule, 200),
+      );
+
+      expect(calls, 2);
+    });
+
+    test(
+      'serves the cache instead of waiting out a long Retry-After',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'api_cache_v1|race_schedule|2026|body': schedule,
+          'api_cache_v1|race_schedule|2026|updated_at': DateTime.now()
+              .subtract(const Duration(hours: 1))
+              .millisecondsSinceEpoch,
+        });
+        var calls = 0;
+
+        final snapshot = await withClient(
+          () => ApiService().getRaceScheduleSnapshot(season: '2026'),
+          (_) async {
+            calls++;
+            return http.Response('later', 429, headers: {'retry-after': '120'});
+          },
+        );
+
+        expect(calls, 1);
+        expect(snapshot.isFromCache, isTrue);
+      },
+    );
+
+    test('a recent cached response skips the request', () async {
+      var calls = 0;
+      Future<http.Response> handler(http.Request _) async {
+        calls++;
+        return http.Response(schedule, 200);
+      }
+
+      await withClient(
+        () => ApiService().getRaceSchedule(season: '2026'),
+        handler,
+      );
+      final second = await withClient(
+        () => ApiService().getRaceScheduleSnapshot(season: '2026'),
+        handler,
+      );
+
+      expect(calls, 1);
+      expect(second.isFromCache, isFalse);
+    });
+
+    test('an older cached response is refreshed', () async {
+      SharedPreferences.setMockInitialValues({
+        'api_cache_v1|race_schedule|2026|body': schedule,
+        'api_cache_v1|race_schedule|2026|updated_at': DateTime.now()
+            .subtract(const Duration(minutes: 2))
+            .millisecondsSinceEpoch,
+      });
+      var calls = 0;
+
+      await withClient(() => ApiService().getRaceSchedule(season: '2026'), (
+        _,
+      ) async {
+        calls++;
+        return http.Response(schedule, 200);
+      });
+
+      expect(calls, 1);
+    });
+  });
 }

@@ -4,13 +4,13 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'data/api_service.dart';
 import 'firebase_options.dart';
 import 'screens/constructor_standings_screen.dart';
 import 'screens/driver_detail_screen.dart';
 import 'screens/driver_standings_screen.dart';
+import 'screens/last_race_results_screen.dart';
 import 'screens/main_shell.dart';
 import 'screens/race_detail_screen.dart';
 import 'screens/splash_screen.dart';
@@ -23,6 +23,8 @@ import 'services/background_task_service.dart';
 import 'services/crash_reporting.dart';
 import 'services/favorite_result_alert_service.dart';
 import 'services/notification_service.dart';
+import 'services/notification_target.dart';
+import 'services/theme_preference.dart';
 import 'services/f1_image_service.dart';
 import 'services/user_preferences.dart';
 import 'services/widget_click_router.dart';
@@ -104,7 +106,6 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
-  static const String _themeKey = 'theme_mode';
   static const MethodChannel _widgetIntentChannel = MethodChannel(
     'gridglance/widget_intent',
   );
@@ -114,6 +115,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   final AppUpdateService _appUpdateService = AppUpdateService();
   final Set<int> _promptedUpdateBuilds = <int>{};
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  StreamSubscription<NotificationTarget>? _notificationTaps;
 
   @override
   void initState() {
@@ -122,10 +124,15 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     _loadThemeMode();
     _checkForWidgetClick();
     _runBackgroundChecks();
+    _notificationTaps = NotificationService.taps.listen(
+      _openNotificationTarget,
+    );
+    unawaited(_openLaunchNotification());
   }
 
   @override
   void dispose() {
+    unawaited(_notificationTaps?.cancel());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -142,9 +149,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   }
 
   Future<void> _loadThemeMode() async {
-    final prefs = await SharedPreferences.getInstance();
-    final stored = prefs.getString(_themeKey);
-    final mode = stored == 'light' ? ThemeMode.light : ThemeMode.dark;
+    final mode = await ThemePreference.load();
     if (!mounted) {
       return;
     }
@@ -153,29 +158,37 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> _toggleTheme() async {
-    final nextMode = _themeMode == ThemeMode.dark
-        ? ThemeMode.light
-        : ThemeMode.dark;
+  Future<void> _setThemeMode(ThemeMode mode) async {
     if (mounted) {
       setState(() {
-        _themeMode = nextMode;
+        _themeMode = mode;
       });
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      _themeKey,
-      nextMode == ThemeMode.dark ? 'dark' : 'light',
-    );
-    unawaited(
-      Analytics.track(
-        'theme_toggled',
-        properties: {'to': nextMode == ThemeMode.dark ? 'dark' : 'light'},
-      ),
-    );
+    await ThemePreference.save(mode);
+    unawaited(Analytics.track('theme_changed', properties: {'to': mode.name}));
   }
 
-  bool get _isDarkMode => _themeMode == ThemeMode.dark;
+  /// The quick toggle flips what is on screen, so in "system" mode it pins
+  /// the opposite of the current system brightness.
+  Future<void> _toggleTheme() =>
+      _setThemeMode(_isDarkMode ? ThemeMode.light : ThemeMode.dark);
+
+  bool get _isDarkMode => switch (_themeMode) {
+    ThemeMode.dark => true,
+    ThemeMode.light => false,
+    ThemeMode.system =>
+      WidgetsBinding.instance.platformDispatcher.platformBrightness ==
+          Brightness.dark,
+  };
+
+  @override
+  void didChangePlatformBrightness() {
+    super.didChangePlatformBrightness();
+    // Keeps the toggle icon in step when following the system.
+    if (_themeMode == ThemeMode.system && mounted) {
+      setState(() {});
+    }
+  }
 
   Future<void> _checkForWidgetClick() async {
     Map<dynamic, dynamic>? result;
@@ -224,38 +237,47 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             season: season,
           );
         case WidgetDestination.driverStandings:
-          final snapshot = await api.getDriverStandingsSnapshot(season: season);
-          screen = DriverStandingsScreen(
-            standings: snapshot.data,
+          final standings = await api.getStandingsOrPreviousSeason(
             season: season,
-            lastUpdated: snapshot.lastUpdated,
-            isFromCache: snapshot.isFromCache,
+          );
+          screen = DriverStandingsScreen(
+            standings: standings.drivers.data,
+            season: standings.season,
+            lastUpdated: standings.drivers.lastUpdated,
+            isFromCache: standings.drivers.isFromCache,
           );
         case WidgetDestination.teamStandings:
-          final snapshot = await api.getConstructorStandingsSnapshot(
+          final standings = await api.getStandingsOrPreviousSeason(
             season: season,
           );
           screen = ConstructorStandingsScreen(
-            standings: snapshot.data,
-            season: season,
-            lastUpdated: snapshot.lastUpdated,
-            isFromCache: snapshot.isFromCache,
+            standings: standings.constructors.data,
+            season: standings.season,
+            lastUpdated: standings.constructors.lastUpdated,
+            isFromCache: standings.constructors.isFromCache,
           );
         case WidgetDestination.driverDetail:
-          final standings = await api.getDriverStandings(season: season);
-          final driver = standings
+          final standings = await api.getStandingsOrPreviousSeason(
+            season: season,
+          );
+          final driver = standings.drivers.data
               .where((d) => d.driverId == target.targetId)
               .firstOrNull;
           if (driver != null) {
-            screen = DriverDetailScreen(driver: driver, season: season);
+            screen = DriverDetailScreen(
+              driver: driver,
+              season: standings.season,
+            );
           }
         case WidgetDestination.teamDetail:
-          final standings = await api.getConstructorStandings(season: season);
-          final team = standings
+          final standings = await api.getStandingsOrPreviousSeason(
+            season: season,
+          );
+          final team = standings.constructors.data
               .where((t) => t.constructorId == target.targetId)
               .firstOrNull;
           if (team != null) {
-            screen = TeamDetailScreen(team: team, season: season);
+            screen = TeamDetailScreen(team: team, season: standings.season);
           }
         case WidgetDestination.raceDetail:
           final race = await api.getNextRace(season: season);
@@ -267,6 +289,70 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       // Offline with no cache: just leave the app on its home tab.
       if (kDebugMode) {
         debugPrint('Widget tap: failed to load ${target.destination}: $error');
+        debugPrint('$stackTrace');
+      }
+    }
+    final destination = screen;
+    if (destination == null || !mounted) {
+      return;
+    }
+    _navigatorKey.currentState?.push(
+      MaterialPageRoute(builder: (_) => destination),
+    );
+  }
+
+  /// Opens the screen for the notification that launched the app, if any.
+  Future<void> _openLaunchNotification() async {
+    final target = await NotificationService.consumeLaunchTarget();
+    if (target != null) {
+      await _openNotificationTarget(target);
+    }
+  }
+
+  Future<void> _openNotificationTarget(NotificationTarget target) async {
+    unawaited(
+      Analytics.track(
+        'notification_tapped',
+        properties: {'destination': target.destination.name},
+      ),
+    );
+    final api = ApiService();
+    final season = target.season;
+    Widget? screen;
+    try {
+      switch (target.destination) {
+        case NotificationDestination.race:
+          final races = await api.getRaceSchedule(season: season);
+          final race = races.where((r) => r.round == target.round).firstOrNull;
+          if (race != null) {
+            screen = RaceDetailScreen(race: race, season: season);
+          }
+        case NotificationDestination.sessionResults:
+          screen = LastRaceResultsScreen(
+            season: season,
+            initialSession: target.session!,
+          );
+        case NotificationDestination.driver:
+          final standings = await api.getDriverStandings(season: season);
+          final driver = standings
+              .where((d) => d.driverId == target.id)
+              .firstOrNull;
+          if (driver != null) {
+            screen = DriverDetailScreen(driver: driver, season: season);
+          }
+        case NotificationDestination.team:
+          final standings = await api.getConstructorStandings(season: season);
+          final team = standings
+              .where((t) => t.constructorId == target.id)
+              .firstOrNull;
+          if (team != null) {
+            screen = TeamDetailScreen(team: team, season: season);
+          }
+      }
+    } catch (error, stackTrace) {
+      // Offline with no cache: just leave the app where it is.
+      if (kDebugMode) {
+        debugPrint('Notification tap: failed to load $target: $error');
         debugPrint('$stackTrace');
       }
     }
@@ -367,7 +453,12 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                 }
               },
             )
-          : MainShell(isDarkMode: _isDarkMode, onToggleTheme: _toggleTheme),
+          : MainShell(
+              isDarkMode: _isDarkMode,
+              onToggleTheme: _toggleTheme,
+              themeMode: _themeMode,
+              onThemeModeChanged: _setThemeMode,
+            ),
     );
   }
 }
